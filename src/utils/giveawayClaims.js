@@ -1,7 +1,28 @@
 
 import { randomBytes } from 'node:crypto';
-import { saveGiveaway } from './giveaways.js';
+import { unwrapReplitData } from './database.js';
 import { logger } from './logger.js';
+
+async function persistGiveaway(client, guildId, giveaway) {
+    if (!client.db) {
+        throw new Error('Database is unavailable');
+    }
+
+    const key = `guild:${guildId}:giveaways`;
+    const stored = unwrapReplitData(await client.db.get(key, {}));
+
+    const giveawayMap = Array.isArray(stored)
+        ? Object.fromEntries(
+            stored
+                .filter(item => item?.messageId)
+                .map(item => [item.messageId, item])
+        )
+        : { ...(stored || {}) };
+
+    giveawayMap[giveaway.messageId] = giveaway;
+
+    await client.db.set(key, giveawayMap);
+}
 
 export async function sendGiveawayWinnerCodes(client, guildId, giveaway, winners) {
     giveaway.claimCodes ??= {};
@@ -10,29 +31,37 @@ export async function sendGiveawayWinnerCodes(client, guildId, giveaway, winners
 
     for (const winnerId of winners) {
         try {
-            // Reuse an existing valid code instead of generating duplicates.
             let claim = giveaway.claimCodes[winnerId];
 
-            if (!claim || claim.invalidated || claim.claimed) {
-                const code = `ESC-${randomBytes(4).toString('hex').toUpperCase()}`;
+            // Never replace an existing code or DM someone twice.
+            if (claim?.claimed || claim?.dmSent) {
+                results.push(`${winnerId}: already processed`);
+                continue;
+            }
 
+            if (!claim || claim.invalidated) {
                 claim = {
-                    code,
+                    code: `ESC-${randomBytes(4).toString('hex').toUpperCase()}`,
                     claimed: false,
                     invalidated: false,
+                    dmSent: false,
                     createdAt: new Date().toISOString()
                 };
 
                 giveaway.claimCodes[winnerId] = claim;
             }
 
+            // Save the code before attempting the DM.
+            await persistGiveaway(client, guildId, giveaway);
+
             const user = await client.users.fetch(winnerId);
+            const guildName = client.guilds.cache.get(guildId)?.name ?? 'our Discord server';
 
             await user.send({
                 embeds: [{
                     color: 0x5865F2,
                     title: '🎉 Congratulations! You Won!',
-                    description: `You won a giveaway in **${client.guilds.cache.get(guildId)?.name ?? 'our Discord server'}**!`,
+                    description: `You won a giveaway in **${guildName}**!`,
                     fields: [
                         {
                             name: '🎁 Prize',
@@ -44,11 +73,7 @@ export async function sendGiveawayWinnerCodes(client, guildId, giveaway, winners
                         },
                         {
                             name: '📩 How to Claim',
-                            value:
-                                '1. Open our Discord server.\n' +
-                                '2. Open a ticket.\n' +
-                                '3. Send your claim code to staff.\n' +
-                                '4. Wait for staff to verify your win.'
+                            value: '1. Open our Discord server.\n2. Open a ticket.\n3. Send your claim code to staff.\n4. Wait for staff to verify your win.'
                         }
                     ],
                     footer: {
@@ -58,15 +83,18 @@ export async function sendGiveawayWinnerCodes(client, guildId, giveaway, winners
                 }]
             });
 
+            claim.dmSent = true;
+            claim.dmSentAt = new Date().toISOString();
+
+            await persistGiveaway(client, guildId, giveaway);
+
             results.push(`${winnerId}: DM sent`);
             logger.info(`Giveaway claim DM sent to ${winnerId}`);
         } catch (error) {
             results.push(`${winnerId}: DM failed (${error.code ?? error.message})`);
-            logger.error(`Giveaway DM failed for ${winnerId}: ${error.message}`);
+            logger.error(`Giveaway claim DM failed for ${winnerId}: ${error.message}`);
         }
     }
-
-    await saveGiveaway(client, guildId, giveaway);
 
     return results;
 }
