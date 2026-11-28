@@ -1,4 +1,6 @@
 import createTicketHandler, {
+  createTicketModalHandler,
+  closeTicketModalHandler,
   closeTicketHandler,
   claimTicketHandler,
   priorityTicketHandler,
@@ -10,6 +12,8 @@ import createTicketHandler, {
 
 export default [
   createTicketHandler,
+  createTicketModalHandler,
+  closeTicketModalHandler,
   closeTicketHandler,
   claimTicketHandler,
   priorityTicketHandler,
