@@ -3,7 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { unwrapReplitData } from './database.js';
 import { logger } from './logger.js';
 
-// Prevent two giveaway processes from DMing the same winner simultaneously.
+const VERIFICATION_CHANNEL_ID = '1575843471191969883';
+
 const processingClaims = new Set();
 
 async function persistGiveaway(client, guildId, giveaway) {
@@ -53,29 +54,78 @@ export async function sendGiveawayWinnerCodes(client, guildId, giveaway, winners
         try {
             let claim = giveaway.claimCodes[winnerId];
 
-            // Do not replace an existing code or send another DM.
             if (claim?.claimed || claim?.dmSent) {
                 results.push(`${winnerId}: already processed`);
                 continue;
             }
 
-            // Generate a code only if this winner does not already have one.
             if (!claim || claim.invalidated) {
                 claim = {
                     code: `ESC-${randomBytes(4).toString('hex').toUpperCase()}`,
                     claimed: false,
                     invalidated: false,
                     dmSent: false,
+                    staffVerificationPosted: false,
                     createdAt: new Date().toISOString()
                 };
 
                 giveaway.claimCodes[winnerId] = claim;
             }
 
-            // Save the code before attempting to send the DM.
+            // Save the claim code before sending anything.
             await persistGiveaway(client, guildId, giveaway);
 
+            // Post the exact same code in the staff channel.
+            if (!claim.staffVerificationPosted) {
+                const verificationChannel = await client.channels
+                    .fetch(VERIFICATION_CHANNEL_ID)
+                    .catch(() => null);
+
+                if (!verificationChannel?.isTextBased()) {
+                    throw new Error('Staff verification channel unavailable.');
+                }
+
+                const staffMessage = await verificationChannel.send({
+                    embeds: [{
+                        color: 0x5865F2,
+                        title: '🔐 Giveaway Winner Verification',
+                        description: 'Compare this code with the code sent to the winner by the bot.',
+                        fields: [
+                            {
+                                name: '🎁 Prize',
+                                value: giveaway.prize || 'Mystery Prize!',
+                                inline: true
+                            },
+                            {
+                                name: '🏆 Winner',
+                                value: `<@${winnerId}>`,
+                                inline: true
+                            },
+                            {
+                                name: '🔑 Verification Code',
+                                value: `\`\`\`${claim.code}\`\`\``
+                            },
+                            {
+                                name: '🆔 Giveaway Message ID',
+                                value: giveaway.messageId
+                            }
+                        ],
+                        footer: {
+                            text: 'Escarpment Giveaway Verification'
+                        },
+                        timestamp: new Date().toISOString()
+                    }]
+                });
+
+                claim.staffVerificationPosted = true;
+                claim.staffVerificationMessageId = staffMessage.id;
+
+                await persistGiveaway(client, guildId, giveaway);
+            }
+
+            // DM the winner using that exact saved code.
             const user = await client.users.fetch(winnerId);
+
             const guildName =
                 client.guilds.cache.get(guildId)?.name ?? 'our Discord server';
 
@@ -99,7 +149,7 @@ export async function sendGiveawayWinnerCodes(client, guildId, giveaway, winners
                                 '1. Open our Discord server.\n' +
                                 '2. Open a ticket.\n' +
                                 '3. Send your claim code to staff.\n' +
-                                '4. Wait for staff to verify your win.'
+                                '4. Staff will compare it with the verification channel.'
                         }
                     ],
                     footer: {
@@ -116,10 +166,12 @@ export async function sendGiveawayWinnerCodes(client, guildId, giveaway, winners
 
             results.push(`${winnerId}: DM sent`);
             logger.info(`Giveaway claim DM sent to ${winnerId}`);
+
         } catch (error) {
-            results.push(`${winnerId}: DM failed (${error.code ?? error.message})`);
+            results.push(`${winnerId}: failed (${error.code ?? error.message})`);
+
             logger.error(
-                `Giveaway claim DM failed for ${winnerId}: ${error.message}`
+                `Giveaway claim processing failed for ${winnerId}: ${error.message}`
             );
         } finally {
             processingClaims.delete(lockKey);
