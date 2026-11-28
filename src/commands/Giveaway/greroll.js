@@ -1,6 +1,5 @@
-
+```js
 import { SlashCommandBuilder, PermissionFlagsBits, MessageFlags } from 'discord.js';
-import { randomBytes } from 'node:crypto';
 import { successEmbed } from '../../utils/embeds.js';
 import { logger } from '../../utils/logger.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
@@ -10,63 +9,18 @@ import {
     createGiveawayEmbed,
     createGiveawayButtons
 } from '../../services/giveawayService.js';
+import { sendGiveawayWinnerCodes } from '../../utils/giveawayClaims.js';
 import { logEvent, EVENT_TYPES } from '../../services/loggingService.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
-function generateClaimCode() {
-    return `ESC-${randomBytes(4).toString('hex').toUpperCase()}`;
-}
-
-async function sendWinnerDM(client, guild, giveaway, winnerId, claimCode) {
-    try {
-        const winner = await client.users.fetch(winnerId);
-
-        await winner.send({
-            embeds: [{
-                color: 0x5865F2,
-                title: '🎉 Congratulations! You Won!',
-                description: `You have been selected as a new winner in **${guild.name}**!`,
-                fields: [
-                    {
-                        name: '🎁 Prize',
-                        value: giveaway.prize || 'Mystery Prize!'
-                    },
-                    {
-                        name: '🔐 Your Claim Code',
-                        value: `\`\`\`${claimCode}\`\`\``
-                    },
-                    {
-                        name: '📩 How to Claim',
-                        value:
-                            '1. Open our Discord server.\n' +
-                            '2. Open a ticket using the ticket system.\n' +
-                            '3. Send your claim code to staff.\n' +
-                            '4. Wait for staff to verify your win.'
-                    }
-                ],
-                footer: {
-                    text: 'Keep your claim code private!'
-                },
-                timestamp: new Date().toISOString()
-            }]
-        });
-
-        logger.info(`Reroll claim DM sent to winner ${winnerId}`);
-        return true;
-    } catch (error) {
-        logger.warn(`Could not DM reroll winner ${winnerId}:`, error.message);
-        return false;
-    }
-}
-
 export default {
     data: new SlashCommandBuilder()
-        .setName("greroll")
-        .setDescription("Rerolls the winner(s) for an ended giveaway.")
+        .setName('greroll')
+        .setDescription('Rerolls the winner(s) for an ended giveaway.')
         .addStringOption(option =>
             option
-                .setName("messageid")
-                .setDescription("The message ID of the ended giveaway.")
+                .setName('messageid')
+                .setDescription('The message ID of the ended giveaway.')
                 .setRequired(true)
         )
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
@@ -90,7 +44,7 @@ export default {
             );
         }
 
-        const messageId = interaction.options.getString("messageid");
+        const messageId = interaction.options.getString('messageid');
 
         if (!messageId || !/^\d+$/.test(messageId)) {
             throw new TitanBotError(
@@ -126,27 +80,38 @@ export default {
             );
         }
 
-        const participants = giveaway.participants || [];
+        const participants = Array.isArray(giveaway.participants)
+            ? giveaway.participants
+            : [];
 
-        if (participants.length < giveaway.winnerCount) {
+        const previousWinners = Array.isArray(giveaway.winnerIds)
+            ? giveaway.winnerIds
+            : [];
+
+        const eligibleParticipants = participants.filter(
+            id => !previousWinners.includes(id)
+        );
+
+        const winnerCount = Number(giveaway.winnerCount) || 1;
+
+        if (eligibleParticipants.length === 0) {
             throw new TitanBotError(
-                'Insufficient participants for reroll',
+                'No eligible reroll winners',
                 ErrorTypes.VALIDATION,
-                'Not enough entries to pick the required number of winners.',
-                { participantsCount: participants.length }
+                'There are no remaining eligible participants to reroll.'
             );
         }
 
         const newWinners = selectWinners(
-            participants.filter(id => !giveaway.winnerIds?.includes(id)),
-            giveaway.winnerCount
+            eligibleParticipants,
+            Math.min(winnerCount, eligibleParticipants.length)
         );
 
         if (newWinners.length === 0) {
             throw new TitanBotError(
                 'No eligible reroll winners',
                 ErrorTypes.VALIDATION,
-                'There are no remaining eligible participants to reroll.'
+                'No new winners could be selected.'
             );
         }
 
@@ -160,32 +125,26 @@ export default {
             rerolledBy: interaction.user.id
         };
 
-        // Invalidate previous winners' claim codes.
-        for (const [userId, claim] of Object.entries(updatedGiveaway.claimCodes)) {
+        // Invalidate the previous winners' claim codes.
+        for (const previousWinnerId of previousWinners) {
+            const claim = updatedGiveaway.claimCodes[previousWinnerId];
+
             if (claim && typeof claim === 'object') {
-                claim.claimed = true;
                 claim.invalidated = true;
             }
         }
 
-        // Generate new claim codes.
-        for (const winnerId of newWinners) {
-            updatedGiveaway.claimCodes[winnerId] = {
-                code: generateClaimCode(),
-                claimed: false,
-                invalidated: false,
-                createdAt: new Date().toISOString()
-            };
-        }
-
         const channel = await interaction.client.channels.fetch(
             giveaway.channelId
-        ).catch(err => {
-            logger.warn(`Could not fetch channel ${giveaway.channelId}:`, err.message);
+        ).catch(error => {
+            logger.warn(
+                `Could not fetch channel ${giveaway.channelId}:`,
+                error.message
+            );
             return null;
         });
 
-        // Save winners and codes even if the original channel is unavailable.
+        // Save the new winners before attempting to send their claim codes.
         await saveGiveaway(
             interaction.client,
             interaction.guildId,
@@ -194,31 +153,33 @@ export default {
 
         const winnerMentions = newWinners
             .map(id => `<@${id}>`)
-            .join(", ");
+            .join(', ');
 
-        // Send the new winner DMs.
-        const dmResults = [];
+        // Use the shared claim-code and DM system.
+        const dmResults = await sendGiveawayWinnerCodes(
+            interaction.client,
+            interaction.guildId,
+            updatedGiveaway,
+            newWinners
+        );
 
-        for (const winnerId of newWinners) {
-            const claimCode = updatedGiveaway.claimCodes[winnerId].code;
+        logger.info(
+            `Reroll claim results: ${dmResults.join(' | ')}`
+        );
 
-            const sent = await sendWinnerDM(
-                interaction.client,
-                interaction.guild,
-                updatedGiveaway,
-                winnerId,
-                claimCode
-            );
-
-            dmResults.push(`${winnerId}: ${sent ? 'DM sent' : 'DM failed'}`);
-        }
+        // Save claim-code results.
+        await saveGiveaway(
+            interaction.client,
+            interaction.guildId,
+            updatedGiveaway
+        );
 
         if (!channel || !channel.isTextBased()) {
             return InteractionHelper.safeReply(interaction, {
                 embeds: [
                     successEmbed(
-                        "Reroll Complete",
-                        `Selected ${newWinners.length} new winner(s) and generated claim codes. Could not find the giveaway channel to announce them.`
+                        'Reroll Complete',
+                        `Selected ${newWinners.length} new winner(s) and processed their claim codes. Could not find the giveaway channel to announce them.`
                     )
                 ],
                 flags: MessageFlags.Ephemeral
@@ -230,14 +191,14 @@ export default {
         if (message) {
             const newEmbed = createGiveawayEmbed(
                 updatedGiveaway,
-                "reroll",
+                'reroll',
                 newWinners
             );
 
             const newRow = createGiveawayButtons(true);
 
             await message.edit({
-                content: "🔄 **GIVEAWAY REROLLED** 🔄",
+                content: '🔄 **GIVEAWAY REROLLED** 🔄',
                 embeds: [newEmbed],
                 components: [newRow]
             });
@@ -246,8 +207,8 @@ export default {
         const announcement =
             `🔄 **GIVEAWAY REROLLED** 🔄\n` +
             `🎉 CONGRATULATIONS ${winnerMentions}!\n` +
-            `You are the new winner(s) of **${giveaway.prize}**!\n` +
-            `📩 Check your DMs for your unique claim code and ticket instructions.`;
+            `You are the new winner(s) of **${giveaway.prize || 'Mystery Prize!'}**!\n` +
+            '📩 Check your DMs for your unique claim code and ticket instructions.';
 
         const existingPingMsg = giveaway.winnerPingMessageId
             ? await channel.messages.fetch(giveaway.winnerPingMessageId).catch(() => null)
@@ -263,6 +224,7 @@ export default {
             });
 
             updatedGiveaway.winnerPingMessageId = newPingMsg.id;
+
             await saveGiveaway(
                 interaction.client,
                 interaction.guildId,
@@ -301,7 +263,10 @@ export default {
                         },
                         {
                             name: 'DM Results',
-                            value: dmResults.map(r => `• ${r}`).join('\n'),
+                            value: dmResults
+                                .map(result => `• ${result}`)
+                                .join('\n')
+                                .slice(0, 1024) || 'No DM results available.',
                             inline: false
                         }
                     ]
@@ -314,11 +279,12 @@ export default {
         return InteractionHelper.safeReply(interaction, {
             embeds: [
                 successEmbed(
-                    "Reroll Successful ✅",
-                    `Successfully rerolled the giveaway for **${giveaway.prize}** in ${channel}. Selected ${newWinners.length} new winner(s).`
+                    'Reroll Successful ✅',
+                    `Successfully rerolled the giveaway for **${giveaway.prize || 'Mystery Prize!'}** in ${channel}. Selected ${newWinners.length} new winner(s).`
                 )
             ],
             flags: MessageFlags.Ephemeral
         });
     }
 };
+```
