@@ -1,14 +1,21 @@
-```js
-import { SlashCommandBuilder, PermissionFlagsBits, MessageFlags } from 'discord.js';
+
+import {
+    SlashCommandBuilder,
+    PermissionFlagsBits,
+    MessageFlags
+} from 'discord.js';
+
 import { successEmbed } from '../../utils/embeds.js';
 import { logger } from '../../utils/logger.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
 import { getGuildGiveaways, saveGiveaway } from '../../utils/giveaways.js';
+
 import {
     selectWinners,
     createGiveawayEmbed,
     createGiveawayButtons
 } from '../../services/giveawayService.js';
+
 import { sendGiveawayWinnerCodes } from '../../utils/giveawayClaims.js';
 import { logEvent, EVENT_TYPES } from '../../services/loggingService.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
@@ -26,21 +33,23 @@ export default {
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 
     async execute(interaction) {
+        await InteractionHelper.safeDefer(interaction, {
+            flags: MessageFlags.Ephemeral
+        });
+
         if (!interaction.inGuild()) {
             throw new TitanBotError(
-                'Giveaway command used outside guild',
+                'Giveaway command used outside a server',
                 ErrorTypes.VALIDATION,
-                'This command can only be used in a server.',
-                { userId: interaction.user.id }
+                'This command can only be used in a server.'
             );
         }
 
         if (!interaction.member.permissions.has(PermissionFlagsBits.ManageGuild)) {
             throw new TitanBotError(
-                'User lacks ManageGuild permission',
+                'Missing Manage Server permission',
                 ErrorTypes.PERMISSION,
-                "You need the 'Manage Server' permission to reroll a giveaway.",
-                { userId: interaction.user.id, guildId: interaction.guildId }
+                "You need the 'Manage Server' permission to reroll a giveaway."
             );
         }
 
@@ -48,10 +57,9 @@ export default {
 
         if (!messageId || !/^\d+$/.test(messageId)) {
             throw new TitanBotError(
-                'Invalid message ID format',
+                'Invalid giveaway message ID',
                 ErrorTypes.VALIDATION,
-                'Please provide a valid message ID.',
-                { providedId: messageId }
+                'Please provide a valid giveaway message ID.'
             );
         }
 
@@ -60,28 +68,28 @@ export default {
             interaction.guildId
         );
 
-        const giveaway = giveaways.find(g => g.messageId === messageId);
+        const giveaway = giveaways.find(
+            item => item.messageId === messageId
+        );
 
         if (!giveaway) {
             throw new TitanBotError(
-                `Giveaway not found: ${messageId}`,
+                'Giveaway not found',
                 ErrorTypes.VALIDATION,
-                'No giveaway was found with that message ID in the database.',
-                { messageId, guildId: interaction.guildId }
+                'No giveaway was found with that message ID.'
             );
         }
 
-        if (!giveaway.isEnded && !giveaway.ended) {
+        if (!giveaway.ended && !giveaway.isEnded) {
             throw new TitanBotError(
-                `Giveaway still active: ${messageId}`,
+                'Giveaway is still active',
                 ErrorTypes.VALIDATION,
-                'This giveaway is still active. Please use `/gend` to end it first.',
-                { messageId, status: 'active' }
+                'This giveaway is still active. Use `/gend` to end it first.'
             );
         }
 
         const participants = Array.isArray(giveaway.participants)
-            ? giveaway.participants
+            ? [...new Set(giveaway.participants)]
             : [];
 
         const previousWinners = Array.isArray(giveaway.winnerIds)
@@ -89,18 +97,21 @@ export default {
             : [];
 
         const eligibleParticipants = participants.filter(
-            id => !previousWinners.includes(id)
+            userId => !previousWinners.includes(userId)
         );
-
-        const winnerCount = Number(giveaway.winnerCount) || 1;
 
         if (eligibleParticipants.length === 0) {
             throw new TitanBotError(
-                'No eligible reroll winners',
+                'No eligible participants',
                 ErrorTypes.VALIDATION,
-                'There are no remaining eligible participants to reroll.'
+                'There are no remaining participants who have not already won.'
             );
         }
+
+        const winnerCount = Math.max(
+            1,
+            Number(giveaway.winnerCount) || 1
+        );
 
         const newWinners = selectWinners(
             eligibleParticipants,
@@ -109,14 +120,16 @@ export default {
 
         if (newWinners.length === 0) {
             throw new TitanBotError(
-                'No eligible reroll winners',
-                ErrorTypes.VALIDATION,
+                'No new winners selected',
+                ErrorTypes.UNKNOWN,
                 'No new winners could be selected.'
             );
         }
 
         const updatedGiveaway = {
             ...giveaway,
+            ended: true,
+            isEnded: true,
             winnerIds: newWinners,
             claimCodes: {
                 ...(giveaway.claimCodes || {})
@@ -127,35 +140,28 @@ export default {
 
         // Invalidate the previous winners' claim codes.
         for (const previousWinnerId of previousWinners) {
-            const claim = updatedGiveaway.claimCodes[previousWinnerId];
+            const oldClaim = updatedGiveaway.claimCodes[previousWinnerId];
 
-            if (claim && typeof claim === 'object') {
-                claim.invalidated = true;
+            if (oldClaim && typeof oldClaim === 'object') {
+                oldClaim.invalidated = true;
             }
         }
 
-        const channel = await interaction.client.channels.fetch(
-            giveaway.channelId
-        ).catch(error => {
-            logger.warn(
-                `Could not fetch channel ${giveaway.channelId}:`,
-                error.message
-            );
-            return null;
-        });
-
-        // Save the new winners before attempting to send their claim codes.
-        await saveGiveaway(
+        const saved = await saveGiveaway(
             interaction.client,
             interaction.guildId,
             updatedGiveaway
         );
 
-        const winnerMentions = newWinners
-            .map(id => `<@${id}>`)
-            .join(', ');
+        if (!saved) {
+            throw new TitanBotError(
+                'Could not save rerolled giveaway',
+                ErrorTypes.UNKNOWN,
+                'The new winners could not be saved. Please try again.'
+            );
+        }
 
-        // Use the shared claim-code and DM system.
+        // Send claim codes to the new winners.
         const dmResults = await sendGiveawayWinnerCodes(
             interaction.client,
             interaction.guildId,
@@ -163,67 +169,76 @@ export default {
             newWinners
         );
 
-        logger.info(
-            `Reroll claim results: ${dmResults.join(' | ')}`
-        );
-
-        // Save claim-code results.
         await saveGiveaway(
             interaction.client,
             interaction.guildId,
             updatedGiveaway
         );
 
-        if (!channel || !channel.isTextBased()) {
+        logger.info(
+            `Giveaway reroll results: ${dmResults.join(' | ')}`
+        );
+
+        const channel = await interaction.client.channels
+            .fetch(giveaway.channelId)
+            .catch(() => null);
+
+        if (!channel || !channel.isTextBased() || !channel.messages) {
             return InteractionHelper.safeReply(interaction, {
                 embeds: [
                     successEmbed(
                         'Reroll Complete',
-                        `Selected ${newWinners.length} new winner(s) and processed their claim codes. Could not find the giveaway channel to announce them.`
+                        `Selected ${newWinners.length} new winner(s), but I could not access the original giveaway channel to update the announcement.`
                     )
                 ],
                 flags: MessageFlags.Ephemeral
             });
         }
 
-        const message = await channel.messages.fetch(messageId).catch(() => null);
+        const giveawayMessage = await channel.messages
+            .fetch(messageId)
+            .catch(() => null);
 
-        if (message) {
-            const newEmbed = createGiveawayEmbed(
-                updatedGiveaway,
-                'reroll',
-                newWinners
-            );
-
-            const newRow = createGiveawayButtons(true);
-
-            await message.edit({
+        if (giveawayMessage) {
+            await giveawayMessage.edit({
                 content: '🔄 **GIVEAWAY REROLLED** 🔄',
-                embeds: [newEmbed],
-                components: [newRow]
+                embeds: [
+                    createGiveawayEmbed(
+                        updatedGiveaway,
+                        'reroll',
+                        newWinners
+                    )
+                ],
+                components: [createGiveawayButtons(true)]
             });
         }
 
+        const winnerMentions = newWinners
+            .map(userId => `<@${userId}>`)
+            .join(', ');
+
         const announcement =
             `🔄 **GIVEAWAY REROLLED** 🔄\n` +
-            `🎉 CONGRATULATIONS ${winnerMentions}!\n` +
-            `You are the new winner(s) of **${giveaway.prize || 'Mystery Prize!'}**!\n` +
-            '📩 Check your DMs for your unique claim code and ticket instructions.';
+            `🎉 Congratulations ${winnerMentions}!\n` +
+            `You won **${giveaway.prize || 'Mystery Prize!'}**!\n` +
+            '📩 Check your DMs for your claim code and ticket instructions.';
 
-        const existingPingMsg = giveaway.winnerPingMessageId
-            ? await channel.messages.fetch(giveaway.winnerPingMessageId).catch(() => null)
-            : null;
+        let pingMessage = null;
 
-        if (existingPingMsg) {
-            await existingPingMsg.edit({
-                content: announcement
-            });
+        if (giveaway.winnerPingMessageId) {
+            pingMessage = await channel.messages
+                .fetch(giveaway.winnerPingMessageId)
+                .catch(() => null);
+        }
+
+        if (pingMessage) {
+            await pingMessage.edit({ content: announcement });
         } else {
-            const newPingMsg = await channel.send({
+            pingMessage = await channel.send({
                 content: announcement
             });
 
-            updatedGiveaway.winnerPingMessageId = newPingMsg.id;
+            updatedGiveaway.winnerPingMessageId = pingMessage.id;
 
             await saveGiveaway(
                 interaction.client,
@@ -232,59 +247,57 @@ export default {
             );
         }
 
-        logger.info(
-            `Giveaway successfully rerolled: ${messageId} with ${newWinners.length} new winners`
-        );
-
         try {
             await logEvent({
                 client: interaction.client,
                 guildId: interaction.guildId,
                 eventType: EVENT_TYPES.GIVEAWAY_REROLL,
                 data: {
-                    description: `Giveaway rerolled: ${giveaway.prize}`,
+                    description: `Giveaway rerolled: ${giveaway.prize || 'Mystery Prize!'}`,
                     channelId: giveaway.channelId,
                     userId: interaction.user.id,
                     fields: [
                         {
-                            name: 'Prize',
+                            name: '🎁 Prize',
                             value: giveaway.prize || 'Mystery Prize!',
                             inline: true
                         },
                         {
-                            name: 'New Winners',
+                            name: '🏆 New Winners',
                             value: winnerMentions,
                             inline: false
                         },
                         {
-                            name: 'Total Entries',
-                            value: participants.length.toString(),
+                            name: '👥 Total Entries',
+                            value: String(participants.length),
                             inline: true
                         },
                         {
-                            name: 'DM Results',
-                            value: dmResults
-                                .map(result => `• ${result}`)
-                                .join('\n')
-                                .slice(0, 1024) || 'No DM results available.',
+                            name: '📩 Claim Code DMs',
+                            value: dmResults.length
+                                ? dmResults.map(result => `• ${result}`).join('\n').slice(0, 1024)
+                                : 'No DM results available.',
                             inline: false
                         }
                     ]
                 }
             });
-        } catch (logError) {
-            logger.debug('Error logging giveaway reroll event:', logError);
+        } catch (error) {
+            logger.debug('Could not log giveaway reroll:', error);
         }
+
+        logger.info(
+            `Giveaway ${messageId} rerolled by ${interaction.user.id}`
+        );
 
         return InteractionHelper.safeReply(interaction, {
             embeds: [
                 successEmbed(
-                    'Reroll Successful ✅',
-                    `Successfully rerolled the giveaway for **${giveaway.prize || 'Mystery Prize!'}** in ${channel}. Selected ${newWinners.length} new winner(s).`
+                    'Reroll Successful! 🎉',
+                    `Selected **${newWinners.length}** new winner(s) for **${giveaway.prize || 'Mystery Prize!'}**. Their claim codes have been processed.`
                 )
             ],
             flags: MessageFlags.Ephemeral
         });
     }
 };
-```
